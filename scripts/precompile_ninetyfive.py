@@ -1,5 +1,6 @@
-"""Compiles every kernel ninetyfive's models launch on Hopper into DG_JIT_CACHE_DIR, without a
-GPU: the read-only cache the ninetyfive wheels carry (.github/workflows/ninetyfive-wheels.yml).
+"""Compiles every kernel ninetyfive's models and tests launch on Hopper into DG_JIT_CACHE_DIR,
+without a GPU: the read-only cache the ninetyfive wheels carry
+(.github/workflows/ninetyfive-wheels.yml).
 
     python precompile_ninetyfive.py [processes]
 
@@ -68,6 +69,20 @@ EXPERTS = {
     "Qwen3.8-Flash-Next": (512, 2560, 640),
 }
 
+# ninetyfive's tests run under DG_JIT_PRECOMPILED_ONLY, so the kernels of their toy models and
+# bare weights ship too: every shape its CI's record of them names, for the GH200 they run on
+# and without uniform_k_scales, which no test passes. A test that launches another fails
+# naming the kernel: add its shape here.
+TEST_SMS = (132,)
+# [N, K] of the tests' FP8 Linears, and of the gate/up weights they run with a fused SwiGLU.
+TEST_LINEARS = (
+    (128, 512), (256, 512), (512, 512), (512, 1024), (768, 512),
+    (1024, 512), (1024, 1024), (1024, 5120), (1536, 512), (2048, 1024),
+)
+TEST_SWIGLUS = ((512, 512), (512, 1024), (1024, 512), (1024, 1024), (2048, 512), (2048, 1024))
+# (experts E, H, I) of the tests' mixtures of experts.
+TEST_EXPERTS = ((64, 512, 256), (64, 512, 384))
+
 
 def linear_shapes():
     """[N, K] of every FP8 Linear above."""
@@ -83,9 +98,10 @@ def swiglu_shapes():
     return sorted({(2 * mlp, hidden) for hidden, mlp, _, _ in LINEARS.values()})
 
 
-def expert_shapes():
-    """(gate/up, down) [E, N, K] of every mixture of experts above."""
-    return sorted(((e, 2 * i, h), (e, h, i)) for e, h, i in EXPERTS.values())
+def expert_shapes(experts=None):
+    """(gate/up, down) [E, N, K] of every mixture of experts above, or of `experts`."""
+    experts = EXPERTS.values() if experts is None else experts
+    return sorted(((e, 2 * i, h), (e, h, i)) for e, h, i in experts)
 
 
 def expert_blocks():
@@ -113,6 +129,16 @@ def tasks():
         for sms in NUM_SMS:
             yield "experts_bf16", gate_up, sms, False
             yield "experts_bf16", down, sms, False
+    # The tests' shapes, less those a model above already has.
+    models = set(linear_shapes()), set(swiglu_shapes())
+    for sms in TEST_SMS:
+        yield from (("linear", shape, sms, False) for shape in TEST_LINEARS if shape not in models[0])
+        yield from (("swiglu", shape, sms, False) for shape in TEST_SWIGLUS if shape not in models[1])
+        for gate_up, down in expert_shapes(TEST_EXPERTS):
+            yield "experts_swiglu", gate_up, sms, False
+            for shape in (gate_up, down):
+                yield "experts_fp8", shape, sms, False
+                yield "experts_bf16", shape, sms, False
 
 
 def precompile(task):
