@@ -1,5 +1,5 @@
 # Builds the DeepGEMM wheels ninetyfive installs (free-threaded CPython 3.14t,
-# torch 2.10 + CUDA 13.0) for x86_64 and aarch64, and attaches them to the
+# torch 2.14 + CUDA 13.0) for x86_64 and aarch64, and attaches them to the
 # release. DeepGEMM JIT-compiles its kernels at runtime; the wheel only carries
 # the C++ extension (tied to TORCH_VERSION) and the kernel headers, plus the
 # kernels of ninetyfive's models and tests (scripts/precompile_ninetyfive.py)
@@ -22,9 +22,9 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.14t"
-  TORCH_VERSION: "2.10.0"
+  TORCH_VERSION: "2.14.1"
   TORCH_INDEX: "https://download.pytorch.org/whl/cu130"
-  CUDA_VERSION: "13.0.1"
+  CUDA_VERSION: "13.0.3"
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   # The nvcc ninetyfive JIT-compiles with (its pyproject pins), part of every cache key.
   NVCC_WHEELS: "nvidia-cuda-nvcc==13.0.88 nvidia-nvvm==13.0.88 nvidia-cuda-cccl==13.0.85"
