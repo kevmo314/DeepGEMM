@@ -160,7 +160,7 @@ jobs:
               assert "sm90_fp8_gemm_1d2d" in str(error) and "is not precompiled" in str(error), error
           else:
               raise AssertionError("DG_JIT_PRECOMPILED_ONLY compiled a kernel")
-          assert not os.listdir(os.environ["DG_JIT_CACHE_DIR"])
+          assert not os.listdir(os.environ["DG_JIT_CACHE_DIR"].split(":")[0])
           PY
 
       - name: Upload artifact
