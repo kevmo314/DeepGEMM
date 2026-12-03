@@ -23,8 +23,8 @@ public:
         CUtensorMap tensor_map_cd;
     };
 
-    static void compile_and_launch(const std::string& tag, const Args& args) {
-        const auto kernel = jit->compile(tag, std::format(R"(
+    static std::string generate(const GemmDesc& gemm_desc, const GemmConfig& gemm_config) {
+        return std::format(R"(
 #include <deep_gemm/impls/sm90_bf16_gemm.cuh>
 
 using namespace deep_gemm;
@@ -46,22 +46,26 @@ static void __instantiate_kernel() {{
 }};
 )",
         // TODO: add CD dtype
-        to_string(args.gemm_desc.major_a), to_string(args.gemm_desc.major_b),
-        get_compiled_dim(args.gemm_desc.m, 'm', args.gemm_desc.compiled_dims),
-        get_compiled_dim(args.gemm_desc.n, 'n', args.gemm_desc.compiled_dims),
-        get_compiled_dim(args.gemm_desc.k, 'k', args.gemm_desc.compiled_dims),
-        args.gemm_desc.num_groups,
-        args.gemm_config.layout.block_m, args.gemm_config.layout.block_n, args.gemm_config.layout.block_k,
-        args.gemm_config.storage_config.swizzle_a_mode,
-        args.gemm_config.storage_config.swizzle_b_mode,
-        args.gemm_config.storage_config.swizzle_cd_mode,
-        args.gemm_config.pipeline_config.num_stages,
-        args.gemm_config.launch_config.num_tma_threads, args.gemm_config.launch_config.num_math_threads,
+        to_string(gemm_desc.major_a), to_string(gemm_desc.major_b),
+        get_compiled_dim(gemm_desc.m, 'm', gemm_desc.compiled_dims),
+        get_compiled_dim(gemm_desc.n, 'n', gemm_desc.compiled_dims),
+        get_compiled_dim(gemm_desc.k, 'k', gemm_desc.compiled_dims),
+        gemm_desc.num_groups,
+        gemm_config.layout.block_m, gemm_config.layout.block_n, gemm_config.layout.block_k,
+        gemm_config.storage_config.swizzle_a_mode,
+        gemm_config.storage_config.swizzle_b_mode,
+        gemm_config.storage_config.swizzle_cd_mode,
+        gemm_config.pipeline_config.num_stages,
+        gemm_config.launch_config.num_tma_threads, gemm_config.launch_config.num_math_threads,
         // TODO: refactor with cluster M/N
-        args.gemm_config.layout.get_cluster_size(), args.gemm_config.layout.cluster_n > 1,
-        args.gemm_config.launch_config.num_sms,
-        to_string(args.gemm_desc.gemm_type), args.gemm_desc.with_accumulation,
-        to_string(args.gemm_desc.cd_dtype)));
+        gemm_config.layout.get_cluster_size(), gemm_config.layout.cluster_n > 1,
+        gemm_config.launch_config.num_sms,
+        to_string(gemm_desc.gemm_type), gemm_desc.with_accumulation,
+        to_string(gemm_desc.cd_dtype));
+    }
+
+    static void compile_and_launch(const std::string& tag, const Args& args) {
+        const auto kernel = jit->compile(tag, generate(args.gemm_desc, args.gemm_config));
 
         // Launch
         jit->launch(
@@ -198,6 +202,42 @@ static void sm90_m_grouped_bf16_gemm_contiguous(const torch::Tensor& a,
         .tensor_map_b = tensor_map_b,
         .tensor_map_cd = tensor_map_cd,
     });
+}
+
+// Compiles the kernel `sm90_m_grouped_bf16_gemm_contiguous` would launch for `num_groups` K-major
+// BF16 [n, k] weights over the contiguous psum layout (`use_psum_layout=true`) with expert blocks
+// of `block_m` rows and `expected_m` rows per group into the disk cache, without a GPU: for
+// `num_sms` SMs and `arch` (e.g., "90a"). Returns the cache entry.
+static std::filesystem::path sm90_m_grouped_bf16_gemm_contiguous_precompile(
+        const int& num_groups, const int& n, const int& k,
+        const int& block_m, const int& expected_m,
+        const int& num_sms, const std::string& arch,
+        const std::string& compiled_dims) {
+    DG_HOST_ASSERT(k % 64 == 0);
+    const int prev_align = heuristics_runtime->get_mk_alignment_for_contiguous_layout();
+    heuristics_runtime->set_mk_alignment_for_contiguous_layout(block_m);
+    const auto m = num_groups * align(expected_m, block_m);
+    const auto desc = GemmDesc {
+        .gemm_type = GemmType::MGroupedContiguousWithPsumLayout,
+        .kernel_type = KernelType::KernelNoSF,
+        .m = m, .n = n, .k = k, .num_groups = num_groups,
+        .a_dtype = torch::kBFloat16, .b_dtype = torch::kBFloat16,
+        .cd_dtype = torch::kBFloat16,
+        .major_a = cute::UMMA::Major::K, .major_b = cute::UMMA::Major::K,
+        .with_accumulation = false,
+        .num_sms = num_sms,
+        // `Runtime::get_tc_util()` unless `set_tc_util` was called
+        .tc_util = 100,
+        .compiled_dims = compiled_dims,
+        .expected_m = expected_m, .expected_n = n, .expected_k = k,
+        .expected_num_groups = num_groups
+    };
+    const auto config = get_best_config<SM90ArchSpec>(desc);
+    heuristics_runtime->set_mk_alignment_for_contiguous_layout(prev_align);
+    deep_jit::cuda::CompilerOptions options;
+    options.arch = arch;
+    return jit->compile_without_load("sm90_m_grouped_bf16_gemm_contiguous",
+                                     SM90BF16GemmRuntime::generate(desc, config), options);
 }
 
 static void sm90_bf16_m_grouped_gemm_masked(const torch::Tensor& a,

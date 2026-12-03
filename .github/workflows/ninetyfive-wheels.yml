@@ -1,8 +1,9 @@
 # Builds the DeepGEMM wheels ninetyfive installs (free-threaded CPython 3.14t,
 # torch 2.10 + CUDA 13.0) for x86_64 and aarch64, and attaches them to the
 # release. DeepGEMM JIT-compiles its kernels at runtime; the wheel only carries
-# the C++ extension (tied to TORCH_VERSION) and the kernel headers, plus
-# ninetyfive's W8A8 kernels precompiled (no GPU needed) as a read-only cache.
+# the C++ extension (tied to TORCH_VERSION) and the kernel headers, plus the
+# kernels of ninetyfive's models (scripts/precompile_ninetyfive.py) precompiled,
+# without a GPU, as a read-only cache.
 
 name: Build ninetyfive wheels
 
@@ -27,25 +28,6 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   # The nvcc ninetyfive JIT-compiles with (its pyproject pins), part of every cache key.
   NVCC_WHEELS: "nvidia-cuda-nvcc==13.0.88 nvidia-nvvm==13.0.88 nvidia-cuda-cccl==13.0.85"
-  # (N, K) of the FP8 projections of the models ninetyfive serves, after fusion:
-  # the qkv, in_proj_qkvz, o_proj/out_proj, gate_up_proj and down_proj of
-  # Qwen3.8-27B-FP8, Qwen3.5-9B and Qwen3.5-0.8B (the decision servers' student).
-  PRECOMPILE_SHAPES: >-
-    [[14336, 5120], [16384, 5120], [5120, 6144], [34816, 5120], [5120, 17408],
-    [10240, 4096], [12288, 4096], [4096, 4096], [24576, 4096], [4096, 12288],
-    [5120, 1024], [8192, 1024], [1024, 2048], [7168, 1024], [1024, 3584]]
-  # H100 SXM, H200 and GH200; H100 PCIe.
-  PRECOMPILE_NUM_SMS: "[132, 114]"
-  # Fused gate/up projections whose SwiGLU fp8_gemm_nt_swiglu computes: (n, k).
-  PRECOMPILE_SWIGLU_SHAPES: "[[34816, 5120], [24576, 4096], [7168, 1024]]"
-  # MoE gate/up projections whose SwiGLU m_grouped_fp8_gemm_nt_contiguous_swiglu
-  # computes: (num_experts, n, k), for Qwen4's 512 experts of I = 640, H = 2560.
-  PRECOMPILE_GROUPED_SWIGLU_SHAPES: "[[512, 1280, 2560]]"
-  # MoE down (and LoRA gate/up) projections m_grouped_fp8_gemm_nt_contiguous
-  # computes over psum layout: (num_experts, n, k) for Qwen4's 512 experts.
-  PRECOMPILE_GROUPED_SHAPES: "[[512, 2560, 640], [512, 1280, 2560]]"
-  # Every kernel above with and without uniform_k_scales (scales constant along K).
-  PRECOMPILE_UNIFORM_K_SCALES: "[false, true]"
 
 defaults:
   run:
@@ -55,7 +37,7 @@ jobs:
   build:
     name: deep-gemm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -128,64 +110,14 @@ jobs:
 
       - name: Precompile kernels
         # With the built extension (the cache keys hash its kernel headers) and the
-        # nvidia-cuda-nvcc wheel (deep_gemm's default CUDA_HOME); every row count
-        # ninetyfive gives DeepGEMM in one call: 1 to 8192. One process per CPU,
-        # each on its own shapes (their kernels differ, so no two compile the same).
+        # nvidia-cuda-nvcc wheel (deep_gemm's default CUDA_HOME): every kernel of
+        # the models scripts/precompile_ninetyfive.py lists, one process per CPU.
         run: |
           python -m pip install ${NVCC_WHEELS}
           unset CUDA_HOME CUDA_PATH
           export DG_JIT_CACHE_DIR="${PWD}/precompiled"
           (cd /tmp && python -c 'import deep_gemm, os; print(os.environ["CUDA_HOME"])')
-          cat > /tmp/precompile.py <<'PY'
-          import json, os, sys, time
-          import deep_gemm
-
-          def tasks():
-              for sms in json.loads(os.environ["PRECOMPILE_NUM_SMS"]):
-                  for uks in json.loads(os.environ["PRECOMPILE_UNIFORM_K_SCALES"]):
-                      for shape in json.loads(os.environ["PRECOMPILE_SHAPES"]):
-                          yield "dense", shape, sms, uks
-                      for shape in json.loads(os.environ["PRECOMPILE_SWIGLU_SHAPES"]):
-                          yield "swiglu", shape, sms, uks
-                      for shape in json.loads(os.environ["PRECOMPILE_GROUPED_SWIGLU_SHAPES"]):
-                          yield "grouped_swiglu", shape, sms, uks
-                      for shape in json.loads(os.environ["PRECOMPILE_GROUPED_SHAPES"]):
-                          yield "grouped", shape, sms, uks
-
-          def precompile(kind, shape, sms, uks):
-              if kind == "dense":
-                  # Every row count: the tiles (block_m 16-256, block_n, clusters)
-                  # follow from it, and each choice is a kernel.
-                  n, k = shape
-                  return {deep_gemm.precompile_fp8_gemm_nt(m, n, k, sms, uniform_k_scales=uks)
-                          for m in range(1, 8193)}
-              if kind == "swiglu":
-                  n, k = shape
-                  return set(deep_gemm.precompile_fp8_gemm_nt_swiglu(n, k, sms, uniform_k_scales=uks))
-              g, n, k = shape
-              if kind == "grouped_swiglu":
-                  # One per expert block size of ninetyfive's grouped layout
-                  return {deep_gemm.precompile_m_grouped_fp8_gemm_nt_contiguous_swiglu(
-                              g, n, k, block_m, sms, uniform_k_scales=uks)
-                          for block_m in (32, 64, 128)}
-              return {deep_gemm.precompile_m_grouped_fp8_gemm_nt_contiguous(
-                          g, n, k, block_m, expected_m, sms, uniform_k_scales=uks)
-                      for block_m, expected_ms in ((32, (16,)), (64, (64,)), (128, (128, 256, 384, 512)))
-                      for expected_m in expected_ms}
-
-          worker, workers = int(sys.argv[1]), int(sys.argv[2])
-          start, kernels = time.monotonic(), set()
-          for task in list(tasks())[worker::workers]:
-              kernels |= precompile(*task)
-          print(f"worker {worker}: {len(kernels)} kernels in {time.monotonic() - start:.0f}s")
-          PY
-          workers=$(nproc)
-          pids=()
-          for worker in $(seq 0 $((workers - 1))); do
-            (cd /tmp && python precompile.py "${worker}" "${workers}") &
-            pids+=($!)
-          done
-          for pid in "${pids[@]}"; do wait "${pid}"; done
+          (cd /tmp && python "${GITHUB_WORKSPACE}/scripts/precompile_ninetyfive.py")
           rm -rf precompiled/tmp && du -sh precompiled
           echo "$(find precompiled/cache -name .committed | wc -l) kernels"
 
@@ -203,9 +135,18 @@ jobs:
           cd /tmp && python - <<'PY'
           import os, deep_gemm
           print(deep_gemm.__version__, os.environ["DG_JIT_CACHE_DIR"])
-          for rows, n, k in ((256, 5120, 6144), (150, 1024, 3584)):
-              path = deep_gemm.precompile_fp8_gemm_nt(rows, n, k, 132)
-              assert path.startswith(os.path.dirname(deep_gemm.__file__)), path
+          packaged = os.path.dirname(deep_gemm.__file__)
+          # Qwen3.8-27B's, Qwen3.5-0.8B's and Qwen2.5-Coder-7B's Linears, Qwen3.5-4B's
+          # SwiGLU, then Qwen3.5-35B-A3B's experts in FP8 and Qwen3.8-Flash-Next's in BF16.
+          paths = [deep_gemm.precompile_fp8_gemm_nt(rows, n, k, sms)
+                   for rows, n, k, sms in ((256, 5120, 6144, 132), (150, 1024, 3584, 114),
+                                           (8192, 37888, 3584, 132))]
+          paths += deep_gemm.precompile_fp8_gemm_nt_swiglu(18432, 2560, 132)
+          paths += [deep_gemm.precompile_m_grouped_fp8_gemm_nt_contiguous_swiglu(256, 1024, 2048, 64, 132),
+                    deep_gemm.precompile_m_grouped_fp8_gemm_nt_contiguous(256, 2048, 512, 128, 200, 132),
+                    deep_gemm.precompile_m_grouped_bf16_gemm_nt_contiguous(512, 1280, 2560, 64, 32, 114)]
+          for path in paths:
+              assert path.startswith(packaged), path
           PY
 
       - name: Upload artifact
