@@ -43,7 +43,7 @@ jobs:
       matrix:
         # x86_64 on lupine (Ubuntu 24.04, glibc 2.39 as in ninetyfive's image); aarch64 on
         # 22.04 for an older glibc baseline, as ninetyfive's flash-attention wheels.
-        os: [lupine, lupine-ubuntu-22.04-arm]
+        os: [lupine-ubuntu-22.04-arm]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
