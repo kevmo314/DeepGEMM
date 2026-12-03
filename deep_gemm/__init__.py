@@ -30,6 +30,17 @@ if os.path.isdir(os.path.join(_precompiled, 'cache')):
     if _precompiled not in _roots.split(':'):
         os.environ['DG_JIT_CACHE_DIR'] = f'{_roots}:{_precompiled}'
 
+    # DG_JIT_PRECOMPILED_ONLY=1 runs on the cached kernels alone, with no nvcc: one that is
+    # missing raises instead of compiling. Without nvcc to ask, the JIT takes the compiler
+    # version in their cache keys from DG_JIT_COMPILER_VERSION: the one these record
+    if 'DG_JIT_COMPILER_VERSION' not in os.environ:
+        import json
+        with os.scandir(os.path.join(_precompiled, 'cache')) as _entries:
+            _entry = next(_entries, None)
+        if _entry is not None:
+            with open(os.path.join(_entry.path, 'meta.json')) as _meta:
+                os.environ['DG_JIT_COMPILER_VERSION'] = json.load(_meta)['compiler_info']['version']
+
 # Configs
 from . import _C
 from ._C import (
